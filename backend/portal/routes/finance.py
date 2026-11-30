@@ -42,6 +42,87 @@ from portal.branding import get_branding as _get_branding_dict  # noqa: E402
 
 router = APIRouter()
 
+
+# ============================================================
+# SHARED FINANCE GUARDS / CELL BUILDERS
+# ============================================================
+class _XLFormula(str):
+    """Marker: this cell is intentionally a spreadsheet formula.
+
+    Everything else written into a workbook is treated as untrusted text. The
+    distinction has to be explicit — a string starting with "=" is a formula to
+    openpyxl whether it came from our own `=SUM(...)` or from a customer name,
+    and guessing which is which by pattern is exactly the bug being fixed.
+    """
+
+
+def _xl_safe(value):
+    """Neutralise spreadsheet formula injection before openpyxl sees a cell.
+
+    openpyxl stores any string beginning with "=" as <f> (a formula), so a
+    customer name, vendor or note is executable once the workbook is opened.
+    Those fields are user-controlled: `RegisterIn.name` only enforces a minimum
+    length, and it flows through `users.name` into `invoices.customer_name`,
+    which the Revenue sheet prints. `'+'`, `'-'`, `'@'` and a leading space stay
+    literal (verified: data_type 's'), so only "=" needs the guard. A leading
+    apostrophe keeps the text readable in the cell.
+    """
+    if isinstance(value, str) and value.startswith("="):
+        return "'" + value
+    return value
+
+
+def _sum_formula(col: str, count: int):
+    """SUM over the data rows of a detail sheet, or literal 0 when empty.
+
+    `=SUM(D2:D1)` is a backwards range that Excel reports as a broken formula —
+    which is exactly what an empty month used to emit.
+    """
+    if count <= 0:
+        return 0.0
+    return _XLFormula(f"=SUM({col}2:{col}{count + 1})")
+
+
+def _coerce_date(raw, *, field: str = "date") -> str:
+    """Normalise a ledger date to YYYY-MM-DD, rejecting anything unparseable.
+
+    Every report buckets a row by slicing this string (`dt[:4]`, `dt[5:7]`).
+    A malformed value used to reach the DB and then raise ValueError inside
+    `_gather_period_data.in_period`, so one junk row returned 500 for every
+    monthly AND annual report at once. Validation belongs at the write edge.
+    """
+    if raw in (None, ""):
+        return datetime.now(timezone.utc).date().isoformat()
+    s = str(raw).strip()[:10]
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid {field} '{raw}'. Use YYYY-MM-DD.",
+        )
+    return s
+
+
+def _inv_revenue(inv: dict) -> float:
+    """Revenue booked from an invoice: the SUBTOTAL, never the tax.
+
+    PPN is collected on behalf of the state — a liability, not income.
+    `total` = subtotal + tax_amount, so treating `total` as revenue inflated net
+    profit by the tax rate the moment `default_tax_percent` left 0. Documents
+    written before `subtotal` existed fall back to their total.
+    """
+    sub = inv.get("subtotal")
+    if sub is None:
+        return float(inv.get("total") or 0)
+    return float(sub or 0)
+
+
+def _inv_tax(inv: dict) -> float:
+    """PPN carried on an invoice — a payable, reported separately from revenue."""
+    return float(inv.get("tax_amount") or 0)
+
+
 # ---------- Employees Master Data ----------
 @router.get("/admin/employees/divisions")
 async def list_employee_divisions(admin=Depends(require_roles("admin", "finance"))):
@@ -52,16 +133,33 @@ async def list_employee_divisions(admin=Depends(require_roles("admin", "finance"
 
 @router.get("/admin/employees")
 async def list_employees(
-    active: bool = True,
+    # Tri-state: "true" (default), "false", or omitted with `all=true` for both.
+    # A plain `active: bool = True` made inactive employees unreachable from the
+    # UI — the list could never show a "Nonaktif" row, so it could never be
+    # re-activated. Explicit `active` still behaves exactly as before.
+    active: Optional[str] = "true",
     division: str | None = None,
+    q: str | None = None,
     admin=Depends(require_roles("admin", "finance")),
 ):
     db = await _get_db()
     query = {}
-    if active is not None:
-        query["active"] = active
+    if active is not None and str(active).strip() != "":
+        v = str(active).strip().lower()
+        if v in ("true", "1", "yes"):
+            query["active"] = True
+        elif v in ("false", "0", "no"):
+            query["active"] = False
+        # anything else = no status filter (all rows)
     if division:
         query["division"] = division
+    if q and q.strip():
+        # The Employees pane already builds `?q=` and re-fetches on every
+        # keystroke; without this parameter FastAPI ignored it silently and the
+        # list never filtered (the search box is wired but was a no-op).
+        rx = {"$regex": re.escape(q.strip()), "$options": "i"}
+        query["$or"] = [{"name": rx}, {"email": rx}, {"position": rx},
+                        {"division": rx}, {"phone": rx}]
     docs = await db.employees.find(query).sort("name", 1).to_list(1000)
     return [_serialize_employee(d) for d in docs]
 
@@ -273,12 +371,20 @@ def _asset_schedule(a: dict) -> list:
         return []
     rows, accumulated = [], 0.0
     for i in range(life_y):
-        accumulated = min(accumulated + annual, base)
+        # Charge first, then accumulate — so `accumulated` is always the exact
+        # sum of the `depreciation` column. Accumulating unrounded amounts made
+        # the printed rows disagree with the printed running total, and the
+        # column could overstate the depreciable base by a few rupiah.
+        if i == life_y - 1:
+            charge = round(base - accumulated, 2)   # absorbs the rounding remainder
+        else:
+            charge = round(annual, 2)
+        accumulated = round(accumulated + charge, 2)
         book = max(value - accumulated, salvage)
         rows.append({
             "period": i + 1,
             "year": start_year + i,
-            "depreciation": round(annual, 2),
+            "depreciation": charge,
             "accumulated_depreciation": round(accumulated, 2),
             "book_value": round(book, 2),
         })
@@ -391,7 +497,7 @@ async def assets_create(payload: dict, admin=Depends(require_roles("admin", "fin
         # legacy fields retained if the client still sends them
         "depreciation_percent": float(payload.get("depreciation_percent", 0) or 0),
         "useful_life_months": int(payload.get("useful_life_months", 0) or 0),
-        "purchase_date": payload.get("purchase_date", ""),
+        "purchase_date": _coerce_date(payload.get("purchase_date"), field="purchase_date") if payload.get("purchase_date") else "",
         "status": payload.get("status") if payload.get("status") in ("active", "disposed") else "active",
         "notes": payload.get("notes", ""),
         "created_at": _now(),
@@ -421,9 +527,17 @@ async def assets_update(aid: str, payload: dict, admin=Depends(require_roles("ad
         elif upd["status"] == "active":
             upd["disposed_at"] = ""
     coerced = _coerce_asset_payload({**upd})
-    upd["salvage_value"] = coerced["salvage_value"]
+    # Only touch salvage when the client actually sent it. The coercion returns
+    # 0.0 for an absent field, so the old unconditional assignment silently
+    # wiped a stored salvage value on every partial PUT — and with it the
+    # depreciable base, the annual charge and the book value. `useful_life_years`
+    # was already guarded this way; this is the missing half of that pair.
+    if "salvage_value" in payload:
+        upd["salvage_value"] = coerced["salvage_value"]
     if coerced["useful_life_years"] > 0:
         upd["useful_life_years"] = coerced["useful_life_years"]
+    if "purchase_date" in upd:
+        upd["purchase_date"] = _coerce_date(upd["purchase_date"], field="purchase_date")
     for k in ("value", "depreciation_percent"):
         if k in upd:
             upd[k] = float(upd[k] or 0)
@@ -468,8 +582,18 @@ async def expenses_list(admin=Depends(require_roles("admin", "finance"))):
 @router.post("/admin/expenses")
 async def expenses_create(payload: dict, admin=Depends(require_roles("admin", "finance"))):
     db = await _get_db()
+    date_str = _coerce_date(payload.get("date"))
+    period = date_str[:7]
+    # Sama seperti kas kecil / salaries / sales fees: a frozen month is frozen.
+    # expenses used to accept writes into any period, so the month-lock could be
+    # walked around from this one tab while every other ledger returned 403.
+    if _month_locked(period):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Cannot add expense for locked month {period}. Contact finance to unlock.",
+        )
     doc = {
-        "date": payload.get("date", datetime.now(timezone.utc).date().isoformat()),
+        "date": date_str,
         "category": payload.get("category", "other"),
         "vendor": payload.get("vendor", ""),
         "amount": float(payload.get("amount", 0) or 0),
@@ -484,6 +608,11 @@ async def expenses_create(payload: dict, admin=Depends(require_roles("admin", "f
 @router.delete("/admin/expenses/{eid}")
 async def expenses_delete(eid: str, admin=Depends(require_roles("admin", "finance"))):
     db = await _get_db()
+    d = await db.expenses.find_one({"_id": _oid(eid)})
+    if not d:
+        raise HTTPException(status_code=404, detail="Not found")
+    if _month_locked((d.get("date") or "")[:7]):
+        raise HTTPException(status_code=403, detail="Cannot delete expense from a locked month")
     r = await db.expenses.delete_one({"_id": _oid(eid)})
     return {"deleted": r.deleted_count}
 
@@ -530,12 +659,28 @@ async def assets_depreciation_report(months: int = 12, a=Depends(require_menu("a
 
 @router.get("/admin/finance/report")
 async def admin_finance_report(a=Depends(require_menu("finance"))):
+    """Legacy aggregate. Superseded by `/admin/finance/detailed`.
+
+    Kept for backward compatibility, but its figures used to be actively
+    misleading: it summed invoices into "revenue" (tax included) and only the
+    `expenses` ledger into "expenses", so with salaries + petty cash + sales fees
+    live it reported +560.298 net profit against a real -22.202.702 loss. It now
+    reads every ledger, books revenue net of PPN, and carries the same totals
+    keys as `/detailed` so any old caller reconciles.
+    """
     db = await _get_db()
     paid = await db.invoices.find({"status": "paid"}).to_list(5000)
-    total_revenue = sum(d.get("total", 0) for d in paid)
-    expenses = await db.expenses.find({}).to_list(5000)
-    total_expenses = sum(d.get("amount", 0) for d in expenses)
-    net_profit = total_revenue - total_expenses
+    total_revenue = sum(_inv_revenue(d) for d in paid)
+    total_tax = sum(_inv_tax(d) for d in paid)
+
+    async def _sum(coll: str) -> float:
+        return sum(float(d.get("amount") or 0) for d in await db[coll].find({}).to_list(5000))
+
+    total_expenses = await _sum("expenses")
+    total_kas_kecil = await _sum("kas_kecil")
+    total_salaries = await _sum("salaries")
+    total_sales_fees = await _sum("sales_fees")
+    expenses_all = total_expenses + total_kas_kecil + total_salaries + total_sales_fees
 
     assets = await db.assets.find({}).to_list(2000)
     total_assets_value = sum(float(a.get("value", 0)) for a in assets)
@@ -549,12 +694,13 @@ async def admin_finance_report(a=Depends(require_menu("finance"))):
         if not p:
             continue
         key = p[:7]
-        by_month_rev[key] = by_month_rev.get(key, 0) + inv.get("total", 0)
-    for e in expenses:
-        key = (e.get("date") or "")[:7]
-        if not key:
-            continue
-        by_month_exp[key] = by_month_exp.get(key, 0) + e.get("amount", 0)
+        by_month_rev[key] = by_month_rev.get(key, 0) + _inv_revenue(inv)
+    for coll in ("expenses", "kas_kecil", "salaries", "sales_fees"):
+        for e in await db[coll].find({}).to_list(5000):
+            key = (e.get("date") or "")[:7]
+            if not key:
+                continue
+            by_month_exp[key] = by_month_exp.get(key, 0) + float(e.get("amount") or 0)
 
     all_keys = sorted(set(by_month_rev.keys()) | set(by_month_exp.keys()))
     monthly = [
@@ -565,8 +711,18 @@ async def admin_finance_report(a=Depends(require_menu("finance"))):
 
     return {
         "total_revenue": total_revenue,
+        "tax_payable": total_tax,
         "total_expenses": total_expenses,
-        "net_profit": net_profit,
+        "total_kas_kecil": total_kas_kecil,
+        "total_salaries": total_salaries,
+        "total_sales_fees": total_sales_fees,
+        "expenses_all": expenses_all,
+        # Operating basis, consistent with the monthly/annual workbooks.
+        # Depreciation does NOT flow into this number: per the operator's
+        # decision it appears only in the Finance Summary (/detailed), where it
+        # is shown as a separate line. `total_depreciation` below stays
+        # informational so an old caller can still read the accumulated figure.
+        "net_profit": total_revenue - expenses_all,
         "total_assets_value": total_assets_value,
         "net_assets_value": net_assets_value,
         "total_depreciation": total_depreciation,
@@ -715,7 +871,7 @@ def _mk_ledger_router(*, collection: str, label: str, extra_fields: list):
 
     async def _create(payload: dict, admin=Depends(get_current_admin)):
         db = await _get_db()
-        date_str = payload.get("date") or datetime.now(timezone.utc).date().isoformat()
+        date_str = _coerce_date(payload.get("date"))
         period = date_str[:7]
         if _month_locked(period):
             raise HTTPException(status_code=403, detail=f"Cannot add {label} for locked month {period}. Contact finance to unlock.")
@@ -848,7 +1004,7 @@ _sal_list = _ledger_list_query(
 
 async def _sal_create(payload: dict, admin=Depends(get_current_admin)):
     db = await _get_db()
-    date_str = payload.get("date") or datetime.now(timezone.utc).date().isoformat()
+    date_str = _coerce_date(payload.get("date"))
     period = date_str[:7]
     if _month_locked(period):
         raise HTTPException(status_code=403, detail=f"Cannot add salary for locked month {period}. Contact finance to unlock.")
@@ -924,7 +1080,7 @@ _sf_list = _ledger_list_query(
 
 async def _sf_create(payload: dict, admin=Depends(get_current_admin)):
     db = await _get_db()
-    date_str = payload.get("date") or datetime.now(timezone.utc).date().isoformat()
+    date_str = _coerce_date(payload.get("date"))
     period = date_str[:7]
     if _month_locked(period):
         raise HTTPException(status_code=403, detail=f"Cannot add sales fee for locked month {period}. Contact finance to unlock.")
@@ -1387,12 +1543,20 @@ async def finance_detailed(a=Depends(require_menu("finance"))):
     """
     db = await _get_db()
     paid = await db.invoices.find({"status": "paid"}).sort("paid_at", -1).to_list(5000)
+    # Internal test invoices are setup rows, not revenue — the same exclusion the
+    # cash-flow forecast and the workbooks apply. Without it, marking a test
+    # invoice paid silently moved the Summary's revenue and net profit.
+    paid = [inv for inv in paid if inv.get("is_test") is not True]
     revenue_rows = [{
         "id": str(inv["_id"]),
         "number": inv.get("number", ""),
         "paid_at": inv.get("paid_at", "")[:10],
         "customer": inv.get("customer_name") or "",
+        # Revenue is the SUBTOTAL; `total` includes PPN, which is a liability.
+        # `total` is still exposed so the invoice column stays reconcilable.
         "total": float(inv.get("total") or 0),
+        "revenue": _inv_revenue(inv),
+        "tax_amount": _inv_tax(inv),
         "period_yyyy_mm": (inv.get("paid_at") or inv.get("created_at", ""))[:7],
     } for inv in paid]
 
@@ -1433,7 +1597,8 @@ async def finance_detailed(a=Depends(require_menu("finance"))):
             "accumulated_depreciation": dep["accumulated_depreciation"],
         })
 
-    total_revenue = sum(r["total"] for r in revenue_rows)
+    total_revenue = sum(r["revenue"] for r in revenue_rows)
+    total_tax_payable = sum(r["tax_amount"] for r in revenue_rows)
     total_expenses = sum(e["amount"] for e in expenses_rows)
     total_kas_kecil = sum(r["amount"] for r in kk_rows)
     total_salaries = sum(r["amount"] for r in sal_rows)
@@ -1449,13 +1614,21 @@ async def finance_detailed(a=Depends(require_menu("finance"))):
         "assets_rows": assets_rows,
         "totals": {
             "revenue": total_revenue,
+            "tax_payable": total_tax_payable,
             "expenses_recurring": total_expenses,
             "kas_kecil": total_kas_kecil,
             "salaries": total_salaries,
             "sales_fees": total_sales_fees,
             "expenses_all": total_all_expenses,
             "depreciation_accumulated": total_depreciation,
+            # Depreciation is reported here ONLY. It is deliberately excluded
+            # from the monthly/annual P&L workbooks (operator decision): those
+            # are cash-basis operating reports, this summary is the financial
+            # statement. See the notes on finance_monthly_xlsx.
             "net_profit": total_revenue - total_all_expenses - total_depreciation,
+            # Operating result before depreciation — the figure the workbooks
+            # report, exposed here so the two can be reconciled in one glance.
+            "net_operating": total_revenue - total_all_expenses,
         },
     }
 
@@ -1466,6 +1639,14 @@ def _idr_fmt(v):
 
 
 def _write_xlsx(sheets: list) -> bytes:
+    """Render sheets with every cell neutralised against formula injection.
+
+    Only `_XLFormula` instances are written as formulas. Everything else — most
+    importantly the customer/vendor/notes columns, which carry user-controlled
+    text — goes through `_xl_safe` so it stays literal. Before this, openpyxl
+    stored any leading "=" as <f>, making a client-supplied name executable when
+    the finance workbook was opened.
+    """
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
     wb = Workbook()
@@ -1478,8 +1659,10 @@ def _write_xlsx(sheets: list) -> bytes:
         ws = wb.create_sheet(title=name[:31])
         for r_idx, row in enumerate(rows, start=1):
             for c_idx, cell in enumerate(row, start=1):
-                c = ws.cell(row=r_idx, column=c_idx, value=cell)
-                if isinstance(cell, (int, float)) or (isinstance(cell, str) and cell.startswith("=")):
+                is_formula = isinstance(cell, _XLFormula)
+                value = str(cell) if is_formula else _xl_safe(cell)
+                c = ws.cell(row=r_idx, column=c_idx, value=value)
+                if isinstance(value, (int, float)) or is_formula:
                     c.number_format = "#,##0"
                 if r_idx == 1:
                     c.font = header_font
@@ -1500,17 +1683,33 @@ def _write_xlsx(sheets: list) -> bytes:
 
 async def _gather_period_data(db, *, year: int, month: Optional[int] = None) -> dict:
     def in_period(dt: str) -> bool:
+        """Does this YYYY-MM-DD string fall in the requested period?
+
+        Defensive on purpose: rows written before `_coerce_date` existed (or by
+        any path that still bypasses it) may hold junk. `int(dt[:4])` used to
+        raise ValueError, and because this runs per row it returned 500 for the
+        whole monthly AND annual report rather than skipping one bad row.
+        """
         if not dt or len(dt) < 7:
             return False
-        y = int(dt[:4])
+        try:
+            y = int(dt[:4])
+            mo = int(dt[5:7])
+        except (TypeError, ValueError):
+            return False
         if y != year:
             return False
         if month is not None:
-            return int(dt[5:7]) == month
+            return mo == month
         return True
 
     paid = await db.invoices.find({"status": "paid"}).to_list(10000)
-    revenue = [i for i in paid if in_period(i.get("paid_at") or i.get("created_at", ""))]
+    # Test invoices are internal setup rows, not revenue. Excluding them here
+    # keeps the workbooks consistent with the cash-flow forecast, which already
+    # filtered them — previously one test invoice marked paid landed in revenue.
+    revenue = [i for i in paid
+               if i.get("is_test") is not True
+               and in_period(i.get("paid_at") or i.get("created_at", ""))]
     expenses = [e for e in await db.expenses.find({}).to_list(10000)
                 if in_period(e.get("date", ""))]
     kk = [e for e in await db.kas_kecil.find({}).to_list(10000) if in_period(e.get("date", ""))]
@@ -1525,50 +1724,61 @@ async def finance_monthly_xlsx(period: str, a=Depends(require_menu("finance"))):
     """`period` is YYYY-MM. Returns an .xlsx with 6 sheets:
     Summary / Revenue / Expenses / Kas Kecil / Salaries / Sales Fees.
     Also freezes the month into `finalized_reports` so it becomes read-only.
+
+    DEPRECIATION IS DELIBERATELY ABSENT (operator decision, 2026-11): this is an
+    operating / cash-basis workbook, and accumulated depreciation only appears in
+    the Finance Summary (`/admin/finance/detailed`) as the financial statement.
+    Do not add a depreciation line here without changing that decision — a test
+    (`test_monthly_xlsx_excludes_depreciation`) pins the absence.
     """
     try:
         y, m = int(period[:4]), int(period[5:7])
     except Exception:
         raise HTTPException(status_code=400, detail="Bad period, use YYYY-MM")
+    if not (1 <= m <= 12):
+        raise HTTPException(status_code=400, detail="Bad period, month must be 01-12")
     db = await _get_db()
     d = await _gather_period_data(db, year=y, month=m)
-    rev_total = sum(float(i.get("total") or 0) for i in d["revenue"])
+    rev_total = sum(_inv_revenue(i) for i in d["revenue"])
+    tax_total = sum(_inv_tax(i) for i in d["revenue"])
     exp_total = sum(float(e.get("amount") or 0) for e in d["expenses"])
     kk_total = sum(float(e.get("amount") or 0) for e in d["kk"])
     sal_total = sum(float(e.get("amount") or 0) for e in d["sal"])
     sf_total = sum(float(e.get("amount") or 0) for e in d["sf"])
     all_exp = exp_total + kk_total + sal_total + sf_total
     net_profit = rev_total - all_exp
+    # Row layout is load-bearing for the =SUM/=B2-B7 formulas below.
     summary = [
-        ["Line", "Amount (IDR)"],
-        ["Revenue (paid invoices)", float(rev_total)],
-        ["Expenses (recurring)", float(exp_total)],
-        ["Kas Kecil (petty cash)", float(kk_total)],
-        ["Salaries", float(sal_total)],
-        ["Sales Fees", float(sf_total)],
-        ["Total expenses", "=SUM(B3:B6)"],
-        ["Net profit (before depreciation)", "=B2-B7"],
+        ["Line", "Amount (IDR)"],                                   # 1 header
+        ["Revenue (paid invoices, excl. PPN)", float(rev_total)],    # 2
+        ["Expenses (recurring)", float(exp_total)],                  # 3
+        ["Kas Kecil (petty cash)", float(kk_total)],                 # 4
+        ["Salaries", float(sal_total)],                              # 5
+        ["Sales Fees", float(sf_total)],                             # 6
+        ["Total operating expenses", _XLFormula("=SUM(B3:B6)")],     # 7
+        ["Net operating profit (before depreciation)", _XLFormula("=B2-B7")],  # 8
+        ["PPN collected (payable, not revenue)", float(tax_total)],  # 9
     ]
-    rev_rows = [["Paid at", "Invoice #", "Customer", "Amount"]] + [
+    rev_rows = [["Paid at", "Invoice #", "Customer", "Amount (excl. PPN)"]] + [
         [i.get("paid_at", "")[:10], i.get("number", ""), i.get("customer_name") or "",
-         float(i.get("total") or 0)] for i in d["revenue"]
-    ] + [["TOTAL", "", "", f"=SUM(D2:D{len(d['revenue']) + 1})"]]
+         _inv_revenue(i)] for i in d["revenue"]
+    ] + [["TOTAL", "", "", _sum_formula("D", len(d["revenue"]))]]
     exp_rows = [["Date", "Category", "Vendor", "Description", "Amount"]] + [
         [e.get("date", ""), e.get("category", ""), e.get("vendor", ""),
          e.get("description", ""), float(e.get("amount") or 0)] for e in d["expenses"]
-    ] + [["TOTAL", "", "", "", f"=SUM(E2:E{len(d['expenses']) + 1})"]]
+    ] + [["TOTAL", "", "", "", _sum_formula("E", len(d["expenses"]))]]
     kk_rows = [["Date", "Category", "Vendor", "Notes", "Amount"]] + [
         [e.get("date", ""), e.get("category", ""), e.get("vendor", ""),
          e.get("notes", ""), float(e.get("amount") or 0)] for e in d["kk"]
-    ] + [["TOTAL", "", "", "", f"=SUM(E2:E{len(d['kk']) + 1})"]]
+    ] + [["TOTAL", "", "", "", _sum_formula("E", len(d["kk"]))]]
     sal_rows = [["Date", "Employee", "Category", "Notes", "Amount"]] + [
         [e.get("date", ""), e.get("employee", ""), e.get("category", ""),
          e.get("notes", ""), float(e.get("amount") or 0)] for e in d["sal"]
-    ] + [["TOTAL", "", "", "", f"=SUM(E2:E{len(d['sal']) + 1})"]]
+    ] + [["TOTAL", "", "", "", _sum_formula("E", len(d["sal"]))]]
     sf_rows = [["Date", "Sales person", "Invoice #", "Notes", "Amount"]] + [
         [e.get("date", ""), e.get("sales_person", ""), e.get("invoice_number", ""),
          e.get("notes", ""), float(e.get("amount") or 0)] for e in d["sf"]
-    ] + [["TOTAL", "", "", "", f"=SUM(E2:E{len(d['sf']) + 1})"]]
+    ] + [["TOTAL", "", "", "", _sum_formula("E", len(d["sf"]))]]
 
     xlsx = _write_xlsx([
         (f"Summary {period}", summary),
@@ -1597,16 +1807,28 @@ async def finance_monthly_xlsx(period: str, a=Depends(require_menu("finance"))):
 
 @router.get("/admin/finance/report/annual/{year}")
 async def finance_annual_xlsx(year: int, a=Depends(require_menu("finance"))):
-    """One workbook with per-month AND cumulative Jan-Dec P&L + assets."""
+    """One workbook with per-month AND cumulative Jan-Dec operating P&L + assets.
+
+    DEPRECIATION IS DELIBERATELY ABSENT from the P&L sheet (operator decision,
+    2026-11): per-month depreciation is not computed here, so a monthly
+    depreciation line would have to be invented. The Assets sheet reports cost,
+    salvage, book value and accumulated depreciation as informational columns —
+    exactly the split the operator asked for: the running charge lives in the
+    Finance Summary, the asset register lives here. A test
+    (`test_annual_pnl_excludes_monthly_depreciation`) pins the absence.
+    """
     db = await _get_db()
     d = await _gather_period_data(db, year=year)
 
     # Per-month buckets
     months = [f"{year}-{m:02d}" for m in range(1, 13)]
-    buckets = {mm: {"rev": 0.0, "exp": 0.0, "kk": 0.0, "sal": 0.0, "sf": 0.0} for mm in months}
+    buckets = {mm: {"rev": 0.0, "tax": 0.0, "exp": 0.0, "kk": 0.0, "sal": 0.0, "sf": 0.0}
+               for mm in months}
     for i in d["revenue"]:
         k = (i.get("paid_at") or i.get("created_at", ""))[:7]
-        if k in buckets: buckets[k]["rev"] += float(i.get("total") or 0)
+        if k in buckets:
+            buckets[k]["rev"] += _inv_revenue(i)
+            buckets[k]["tax"] += _inv_tax(i)
     for e in d["expenses"]:
         k = e.get("date", "")[:7]
         if k in buckets: buckets[k]["exp"] += float(e.get("amount") or 0)
@@ -1620,10 +1842,10 @@ async def finance_annual_xlsx(year: int, a=Depends(require_menu("finance"))):
         k = e.get("date", "")[:7]
         if k in buckets: buckets[k]["sf"] += float(e.get("amount") or 0)
 
-    # Monthly + cumulative sheet
-    monthly_rows = [["Month", "Revenue", "Recurring exp.", "Kas Kecil", "Salaries",
-                     "Sales Fees", "Total expenses", "Net profit",
-                     "Cumulative revenue", "Cumulative net"]]
+    # Monthly + cumulative sheet. No depreciation column by design (see docstring).
+    monthly_rows = [["Month", "Revenue (excl. PPN)", "Recurring exp.", "Kas Kecil", "Salaries",
+                     "Sales Fees", "Total expenses", "Net operating profit",
+                     "Cumulative revenue", "Cumulative net", "PPN collected (payable)"]]
     cum_rev = cum_net = 0.0
     for idx, mm in enumerate(months):
         b = buckets[mm]
@@ -1633,15 +1855,19 @@ async def finance_annual_xlsx(year: int, a=Depends(require_menu("finance"))):
         rn = idx + 2
         monthly_rows.append([mm, float(b["rev"]), float(b["exp"]), float(b["kk"]),
                              float(b["sal"]), float(b["sf"]),
-                             f"=SUM(C{rn}:F{rn})", f"=B{rn}-G{rn}",
-                             float(cum_rev), float(cum_net)])
+                             _XLFormula(f"=SUM(C{rn}:F{rn})"),
+                             _XLFormula(f"=B{rn}-G{rn}"),
+                             float(cum_rev), float(cum_net), float(b["tax"])])
     total_rev = sum(b["rev"] for b in buckets.values())
     total_exp_all = sum(b["exp"] + b["kk"] + b["sal"] + b["sf"] for b in buckets.values())
-    monthly_rows.append(["TOTAL", "=SUM(B2:B13)", "", "", "", "",
-                         "=SUM(G2:G13)", "=B14-G14",
-                         float(total_rev), float(total_rev - total_exp_all)])
+    total_tax = sum(b["tax"] for b in buckets.values())
+    monthly_rows.append(["TOTAL", _XLFormula("=SUM(B2:B13)"), "", "", "", "",
+                         _XLFormula("=SUM(G2:G13)"), _XLFormula("=B14-G14"),
+                         float(total_rev), float(total_rev - total_exp_all),
+                         float(total_tax)])
 
-    # Assets sheet (straight-line depreciation)
+    # Assets sheet — the asset register. Accumulated depreciation is shown here
+    # as information; it is NOT an expense line of the P&L sheet above.
     asset_rows = [["Asset", "Category", "Purchased", "Cost", "Salvage",
                    "Useful life (yr)", "Annual depreciation",
                    "Book value", "Accumulated depreciation"]]
@@ -1661,9 +1887,9 @@ async def finance_annual_xlsx(year: int, a=Depends(require_menu("finance"))):
                        _idr_fmt(total_book), _idr_fmt(total_cost - total_book)])
 
     # Details
-    rev_rows = [["Paid at", "Invoice #", "Customer", "Amount"]] + [
+    rev_rows = [["Paid at", "Invoice #", "Customer", "Amount (excl. PPN)"]] + [
         [i.get("paid_at", "")[:10], i.get("number", ""), i.get("customer_name") or "",
-         _idr_fmt(i.get("total"))] for i in d["revenue"]] + [["TOTAL", "", "", _idr_fmt(total_rev)]]
+         _idr_fmt(_inv_revenue(i))] for i in d["revenue"]] + [["TOTAL", "", "", _idr_fmt(total_rev)]]
 
     xlsx = _write_xlsx([
         (f"P&L {year}", monthly_rows),
@@ -1675,6 +1901,7 @@ async def finance_annual_xlsx(year: int, a=Depends(require_menu("finance"))):
         {"period": str(year), "kind": "annual"},
         {"$set": {"period": str(year), "kind": "annual",
                   "totals": {"revenue": total_rev, "expenses_all": total_exp_all,
+                             "tax_payable": total_tax,
                              "net_profit": total_rev - total_exp_all},
                   "generated_at": _now()}},
         upsert=True,

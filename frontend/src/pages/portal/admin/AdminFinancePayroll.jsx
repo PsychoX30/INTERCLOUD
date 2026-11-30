@@ -68,13 +68,21 @@ export const EmployeesPane = () => {
   const [editing, setEditing] = useState(null); // null | {} (new) | employee
   const [err, setErr] = useState("");
   const [q, setQ] = useState("");
+  // "" = semua, "true"/"false" = filter status. Backend `active` is a tri-state
+  // param now: without it, inactive employees were permanently invisible here,
+  // so a "Nonaktif" row could never be found or re-activated from the UI.
+  const [activeFilter, setActiveFilter] = useState("true");
 
   const load = () => {
-    api.get(`/admin/employees${q ? `?q=${encodeURIComponent(q)}` : ""}`)
+    const params = new URLSearchParams();
+    if (q.trim()) params.set("q", q.trim());
+    if (activeFilter) params.set("active", activeFilter);
+    const qs = params.toString();
+    api.get(`/admin/employees${qs ? `?${qs}` : ""}`)
       .then((r) => setRows(Array.isArray(r.data) ? r.data : (r.data.items || [])))
       .catch((e) => setErr(e?.response?.data?.detail || "Gagal memuat data karyawan."));
   };
-  useEffect(() => { load(); /* eslint-disable-next-line */ }, [q]);
+  useEffect(() => { load(); /* eslint-disable-next-line */ }, [q, activeFilter]);
   useEffect(() => {
     api.get("/admin/employees/divisions").then((r) => setDivisions(r.data || [])).catch(() => setDivisions([]));
   }, []);
@@ -90,11 +98,29 @@ export const EmployeesPane = () => {
 
   return (
     <div>
-      <div className="mb-3 flex justify-between items-center">
+      <div className="mb-3 flex flex-wrap gap-2 items-center">
+        <input
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder="Cari nama / email / jabatan…"
+          className={`${inputClass} h-9 w-64`}
+          data-testid="employees-search"
+        />
+        <select
+          value={activeFilter}
+          onChange={(e) => setActiveFilter(e.target.value)}
+          className={`${inputClass} h-9 w-36`}
+          data-testid="employees-status-filter"
+          title="Status karyawan"
+        >
+          <option value="true">Aktif</option>
+          <option value="false">Nonaktif</option>
+          <option value="">Semua</option>
+        </select>
         <div className="text-sm text-slate-500">
           <b className="text-[#0a2350]">{rows.length}</b> karyawan terdaftar
         </div>
-        <button onClick={() => setEditing({})} className={btnPrimary} data-testid="add-employee">
+        <button onClick={() => setEditing({})} className={`${btnPrimary} ml-auto`} data-testid="add-employee">
           <Plus className="h-4 w-4" /> Tambah karyawan
         </button>
       </div>
