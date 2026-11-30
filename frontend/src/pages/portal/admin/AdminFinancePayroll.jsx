@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { api, getToken } from "../../../portal/api";
 import { Card, Loading, btnPrimary, btnSecondary, inputClass, labelClass } from "../ui";
 import { Plus, Trash2, FileText, Pencil, UserCog } from "lucide-react";
+import { parseAmount, amountFieldValue, sumItems, itemsPayload, formatIDR } from "./amountInput";
 
 const idr = (v) => "Rp " + Number(v || 0).toLocaleString("id-ID", { maximumFractionDigits: 0 });
 const BASE = process.env.REACT_APP_BACKEND_URL;
@@ -325,10 +326,10 @@ export const SalariesPane = () => {
   const formEmployees = form.division ? employees.filter((e) => e.division === form.division) : employees;
   const pickDivision = (d) => setForm({ ...form, division: d, employee_id: "" });
 
-  const addItem = () => setItems([...items, { description: "", amount: 0 }]);
+  const addItem = () => setItems([...items, { description: "", amount: "" }]);
   const rmItem = (i) => setItems(items.filter((_, idx) => idx !== i));
   const setItem = (i, key, val) => setItems(items.map((it, idx) => idx === i ? { ...it, [key]: val } : it));
-  const itemsTotal = items.reduce((s, it) => s + Number(it.amount || 0), 0);
+  const itemsTotal = sumItems(items);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -336,10 +337,12 @@ export const SalariesPane = () => {
     if (!form.employee_id) { setFormErr("Pilih karyawan dulu."); return; }
     if (itemsTotal === 0) { setFormErr("Total gaji tidak boleh 0."); return; }
     try {
-      await api.post("/admin/salaries", { ...form, items });
+      // Potongan (kasbon/hutang) is a negative row; the backend sums the items
+      // as-is, so the sign has to arrive intact.
+      await api.post("/admin/salaries", { ...form, items: itemsPayload(items) });
       setAdding(false);
       setForm({ date: today(), division: "", employee_id: "", category: "", notes: "" });
-      setItems([{ description: "", amount: 0 }]);
+      setItems([{ description: "", amount: "" }]);
       setTick((t) => t + 1);
     } catch (e2) {
       setFormErr(e2?.response?.data?.detail || "Failed to save");
@@ -409,11 +412,15 @@ export const SalariesPane = () => {
                   <label><div className={labelClass}>Keterangan</div>
                     <input value={it.description} onChange={(e) => setItem(i, "description", e.target.value)} className={inputClass} placeholder="e.g. Gaji pokok / BPJS / Pajak" data-testid={`salaries-item-${i}-desc`} /></label>
                   <label><div className={labelClass}>Nominal</div>
-                    <input type="number" value={it.amount} onChange={(e) => setItem(i, "amount", Number(e.target.value))} className={inputClass} data-testid={`salaries-item-${i}-amount`} /></label>
+                    <input type="text" inputMode="decimal" value={amountFieldValue(it.amount)} onChange={(e) => setItem(i, "amount", e.target.value)} placeholder="minus untuk potongan, mis. -500000" className={inputClass} data-testid={`salaries-item-${i}-amount`} /></label>
                   <button type="button" onClick={() => rmItem(i)} disabled={items.length === 1} className="h-9 w-9 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 disabled:opacity-30" title="Hapus"><Trash2 className="h-4 w-4" /></button>
                 </div>
               ))}
-              <div className="text-right text-sm mt-1">Total: <b className="text-[#0a2350]" data-testid="salaries-items-total">{idr(itemsTotal)}</b></div>
+              <div className="text-right text-sm mt-1">Total: <b className="text-[#0a2350]" data-testid="salaries-items-total">{formatIDR(itemsTotal)}</b></div>
+            </div>
+
+            <div className="col-span-full text-[11px] text-slate-500 -mt-1">
+              Baris bernilai minus dihitung sebagai potongan (kasbon / hutang), jadi ikut mengurangi total.
             </div>
 
             <div className="col-span-full flex justify-end gap-2 mt-2">
@@ -449,7 +456,7 @@ export const SalariesPane = () => {
                   <td className="px-4 py-3 text-slate-500">{r.position || "-"}</td>
                   <td className="px-4 py-3">{r.category || "-"}</td>
                   <td className="px-4 py-3 text-center text-slate-500">{r.items ? r.items.length : 1}</td>
-                  <td className="px-4 py-3 text-right font-bold text-red-700">{idr(r.amount)}</td>
+                  <td className="px-4 py-3 text-right font-bold text-red-700">{formatIDR(r.amount)}</td>
                   <td className="px-4 py-3 text-right">
                     <span className="inline-flex items-center gap-3">
                       <a
@@ -528,10 +535,10 @@ export const SalesFeesPane = () => {
   const pickCustomer = (id) => { setCustomerId(id); setServiceId(""); };
   const pickService = (id) => { setServiceId(id); };
 
-  const addItem = () => setItems([...items, { invoice_id: "", invoice_number: "", manual: false, description: "", amount: 0 }]);
+  const addItem = () => setItems([...items, { invoice_id: "", invoice_number: "", manual: false, description: "", amount: "" }]);
   const rmItem = (i) => setItems(items.filter((_, idx) => idx !== i));
   const setItem = (i, key, val) => setItems(items.map((it, idx) => idx === i ? { ...it, [key]: val } : it));
-  const itemsTotal = items.reduce((s, it) => s + Number(it.amount || 0), 0);
+  const itemsTotal = sumItems(items);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -545,7 +552,7 @@ export const SalesFeesPane = () => {
       sales_person_id: salesId,
       items: items.map((it) => ({
         description: it.description,
-        amount: Number(it.amount) || 0,
+        amount: parseAmount(it.amount),
         invoice_id: it.manual ? "" : (it.invoice_id || ""),
         invoice_number: it.manual ? (it.invoice_number || "") : ((invoiceList.find((i) => i.id === it.invoice_id) || {}).number || ""),
         customer_id: customerId || "",
@@ -556,7 +563,7 @@ export const SalesFeesPane = () => {
       await api.post("/admin/sales-fees", payload);
       setAdding(false);
       setForm({ date: today(), notes: "" });
-      setItems([{ invoice_id: "", invoice_number: "", manual: false, description: "", amount: 0 }]);
+      setItems([{ invoice_id: "", invoice_number: "", manual: false, description: "", amount: "" }]);
       setSalesId(""); setCustomerId(""); setServiceId("");
       setTick((t) => t + 1);
     } catch (e2) {
@@ -654,11 +661,11 @@ export const SalesFeesPane = () => {
                   <label><div className={labelClass}>Keterangan</div>
                     <input value={it.description} onChange={(e) => setItem(i, "description", e.target.value)} className={inputClass} placeholder="e.g. Fee closing / komisi" data-testid={`sales-fees-item-${i}-desc`} /></label>
                   <label><div className={labelClass}>Nominal</div>
-                    <input type="number" value={it.amount} onChange={(e) => setItem(i, "amount", Number(e.target.value))} className={inputClass} data-testid={`sales-fees-item-${i}-amount`} /></label>
+                    <input type="text" inputMode="decimal" value={amountFieldValue(it.amount)} onChange={(e) => setItem(i, "amount", e.target.value)} placeholder="minus untuk potongan, mis. -50000" className={inputClass} data-testid={`sales-fees-item-${i}-amount`} /></label>
                   <button type="button" onClick={() => rmItem(i)} disabled={items.length === 1} className="h-9 w-9 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 disabled:opacity-30" title="Hapus"><Trash2 className="h-4 w-4" /></button>
                 </div>
               ))}
-              <div className="text-right text-sm mt-1">Total: <b className="text-[#0a2350]" data-testid="sales-fees-items-total">{idr(itemsTotal)}</b></div>
+              <div className="text-right text-sm mt-1">Total: <b className="text-[#0a2350]" data-testid="sales-fees-items-total">{formatIDR(itemsTotal)}</b></div>
             </div>
 
             <div className="col-span-full flex justify-end gap-2 mt-2">
@@ -694,7 +701,7 @@ export const SalesFeesPane = () => {
                     <td className="px-4 py-3 text-xs text-slate-500">{legacyInv.length ? legacyInv.join(", ") : "-"}</td>
                     <td className="px-4 py-3 text-slate-500">{r.period_yyyy_mm || "-"}</td>
                     <td className="px-4 py-3 text-center text-slate-500">{r.items ? r.items.length : 1}</td>
-                    <td className="px-4 py-3 text-right font-bold text-red-700">{idr(r.amount)}</td>
+                    <td className="px-4 py-3 text-right font-bold text-red-700">{formatIDR(r.amount)}</td>
                     <td className="px-4 py-3 text-right">
                       <span className="inline-flex items-center gap-3">
                         <a

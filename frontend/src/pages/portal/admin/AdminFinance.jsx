@@ -4,6 +4,7 @@ import { PageHeader, Card, Loading, EmptyState, btnPrimary, btnSecondary, inputC
 import { Download, Plus, Trash2, Lock, TrendingUp, Wallet, HandCoins, Users, ShoppingCart, ReceiptText, Percent, Save, Loader2, Activity, FileText, Send, Mail } from "lucide-react";
 import { ComposedChart, Bar, Line, XAxis, YAxis, Tooltip as ReTooltip, CartesianGrid, ResponsiveContainer, Legend } from "recharts";
 import { EmployeesPane, SalariesPane, SalesFeesPane as PayrollSalesFeesPane } from "./AdminFinancePayroll";
+import { parseAmount, amountFieldValue, sumItems, formatIDR } from "./amountInput";
 
 const idr = (v) => "Rp " + Number(v || 0).toLocaleString("id-ID", { maximumFractionDigits: 0 });
 const BASE = process.env.REACT_APP_BACKEND_URL;
@@ -266,25 +267,27 @@ const AssetsList = ({ rows }) => (
 
 const LedgerPane = ({ rows, onChange, kind, extras, rowAction, useItems = false }) => {
   const [adding, setAdding] = useState(false);
-  const [form, setForm] = useState({ date: new Date().toISOString().slice(0, 10), amount: 0 });
-  const [items, setItems] = useState([{ description: "", amount: 0 }]);
+  const [form, setForm] = useState({ date: new Date().toISOString().slice(0, 10), amount: "" });
+  const [items, setItems] = useState([{ description: "", amount: "" }]);
   const [err, setErr] = useState("");
 
-  const addItem = () => setItems([...items, { description: "", amount: 0 }]);
+  const addItem = () => setItems([...items, { description: "", amount: "" }]);
   const rmItem = (i) => setItems(items.filter((_, idx) => idx !== i));
   const setItem = (i, key, val) => setItems(items.map((it, idx) => idx === i ? { ...it, [key]: val } : it));
-  const itemsTotal = items.reduce((s, it) => s + Number(it.amount || 0), 0);
+  const itemsTotal = sumItems(items);
 
   const submit = async (e) => {
     e.preventDefault();
     setErr("");
-    const payload = useItems ? { ...form, items } : form;
+    const payload = useItems
+      ? { ...form, items: items.map((it) => ({ description: String(it.description || "").trim(), amount: parseAmount(it.amount) })) }
+      : { ...form, amount: parseAmount(form.amount) };
     if (useItems && itemsTotal === 0) { setErr("Jumlah total tidak boleh 0."); return; }
     try {
       await api.post(`/admin/${kind}`, payload);
       setAdding(false);
-      setForm({ date: new Date().toISOString().slice(0, 10), amount: 0 });
-      setItems([{ description: "", amount: 0 }]);
+      setForm({ date: new Date().toISOString().slice(0, 10), amount: "" });
+      setItems([{ description: "", amount: "" }]);
       onChange();
     } catch (e2) {
       setErr(e2?.response?.data?.detail || "Failed to save");
@@ -295,13 +298,13 @@ const LedgerPane = ({ rows, onChange, kind, extras, rowAction, useItems = false 
     try { await api.delete(`/admin/${kind}/${id}`); onChange(); }
     catch (e) { alert(e?.response?.data?.detail || "Delete failed"); }
   };
-  const total = rows.reduce((s, r) => s + Number(r.amount || 0), 0);
+  const total = sumItems(rows);
 
   return (
     <div>
       <div className="mb-3 flex justify-between items-center">
         <div className="text-sm text-slate-500">
-          <b className="text-[#0a2350]">{rows.length}</b> entries · Total <b className="text-red-700">{idr(total)}</b>
+          <b className="text-[#0a2350]">{rows.length}</b> entries · Total <b className="text-red-700">{formatIDR(total)}</b>
         </div>
         <button onClick={() => setAdding(!adding)} className={btnPrimary} data-testid={`add-${kind}`}><Plus className="h-4 w-4" /> Add entry</button>
       </div>
@@ -311,7 +314,7 @@ const LedgerPane = ({ rows, onChange, kind, extras, rowAction, useItems = false 
           {err && <div className="text-sm bg-red-50 border border-red-200 text-red-700 rounded px-3 py-2 mb-2">{err}</div>}
           <form onSubmit={submit} className="grid grid-cols-2 md:grid-cols-4 gap-2">
             <label><div className={labelClass}>Date</div><input type="date" required value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} className={inputClass} data-testid={`${kind}-date`} /></label>
-            {!useItems && <label><div className={labelClass}>Amount (IDR)</div><input type="number" required value={form.amount} onChange={(e) => setForm({ ...form, amount: Number(e.target.value) })} className={inputClass} data-testid={`${kind}-amount`} /></label>}
+            {!useItems && <label><div className={labelClass}>Amount (IDR)</div><input type="text" inputMode="decimal" required value={amountFieldValue(form.amount)} onChange={(e) => setForm({ ...form, amount: e.target.value })} className={inputClass} data-testid={`${kind}-amount`} /></label>}
             {extras.map((k) => (
               <label key={k}><div className={labelClass}>{k.replace(/_/g, " ")}</div><input value={form[k] || ""} onChange={(e) => setForm({ ...form, [k]: e.target.value })} className={inputClass} data-testid={`${kind}-${k}`} /></label>
             ))}
@@ -325,11 +328,11 @@ const LedgerPane = ({ rows, onChange, kind, extras, rowAction, useItems = false 
                 {items.map((it, i) => (
                   <div key={i} className="grid grid-cols-[1fr_140px_32px] gap-2 mb-2 items-end">
                     <label><div className={labelClass}>Keterangan</div><input value={it.description} onChange={(e) => setItem(i, "description", e.target.value)} className={inputClass} placeholder="e.g. Gaji pokok / BPJS / Pajak" data-testid={`${kind}-item-${i}-desc`} /></label>
-                    <label><div className={labelClass}>Nominal</div><input type="number" value={it.amount} onChange={(e) => setItem(i, "amount", Number(e.target.value))} className={inputClass} data-testid={`${kind}-item-${i}-amount`} /></label>
+                    <label><div className={labelClass}>Nominal</div><input type="text" inputMode="decimal" value={amountFieldValue(it.amount)} onChange={(e) => setItem(i, "amount", e.target.value)} className={inputClass} data-testid={`${kind}-item-${i}-amount`} /></label>
                     <button type="button" onClick={() => rmItem(i)} disabled={items.length === 1} className="h-9 w-9 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 disabled:opacity-30" title="Hapus"><Trash2 className="h-4 w-4" /></button>
                   </div>
                 ))}
-                <div className="text-right text-sm mt-1">Total: <b className="text-[#0a2350]" data-testid={`${kind}-items-total`}>{idr(itemsTotal)}</b></div>
+                <div className="text-right text-sm mt-1">Total: <b className="text-[#0a2350]" data-testid={`${kind}-items-total`}>{formatIDR(itemsTotal)}</b></div>
               </div>
             )}
 
@@ -355,7 +358,7 @@ const LedgerPane = ({ rows, onChange, kind, extras, rowAction, useItems = false 
               <tr key={r.id} className="border-t border-slate-100">
                 <td className="px-4 py-3 text-slate-600">{r.date}</td>
                 {extras.map((k) => <td key={k} className="px-4 py-3">{r[k] || "-"}</td>)}
-                <td className="px-4 py-3 text-right font-bold text-red-700">{idr(r.amount)}</td>
+                <td className="px-4 py-3 text-right font-bold text-red-700">{formatIDR(r.amount)}</td>
                 <td className="px-4 py-3 text-right">
                   <span className="inline-flex items-center gap-3">
                     {rowAction && rowAction(r)}

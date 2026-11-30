@@ -1070,7 +1070,15 @@ router.delete("/admin/sales-fees/{item_id}")(_sf_delete)
 
 
 def _fmt_amount(v):
-    return "Rp " + f"{float(v or 0):,.0f}".replace(",", ".")
+    """IDR with the sign in front of "Rp": "-Rp 1.500.000", not "Rp -1.500.000".
+
+    A salary entry can carry a negative component (potongan kasbon / hutang),
+    so the sign has to be readable on the document. "Rp -1.500.000" reads as a
+    positive amount with a stray dash.
+    """
+    n = float(v or 0)
+    body = f"{abs(n):,.0f}".replace(",", ".")
+    return ("-Rp " if n < 0 else "Rp ") + body
 
 
 def _esc(value: str | None, fallback: str = "-") -> str:
@@ -1182,7 +1190,7 @@ async def render_salary_slip(sid: str, format: str = "pdf", admin=Depends(get_cu
     period = _safe_period(d.get("period_yyyy_mm") or (d.get("date") or "")[:7])
     payment_date = _esc((d.get("date") or "")[:10])
     amount = float(d.get("amount") or 0)
-    amount_str = "Rp " + f"{amount:,.0f}".replace(",", ".")
+    amount_str = _fmt_amount(amount)
     employee = _esc(d.get("employee"))
     category = _esc(d.get("category")) if d.get("category") else "Gaji pokok"
     issued = datetime.now(timezone.utc).date().isoformat()
@@ -1265,7 +1273,7 @@ async def render_sales_fee_slip(sid: str, format: str = "pdf", admin=Depends(get
     period = _safe_period(d.get("period_yyyy_mm") or (d.get("date") or "")[:7])
     payment_date = _esc((d.get("date") or "")[:10])
     amount = float(d.get("amount") or 0)
-    amount_str = "Rp " + f"{amount:,.0f}".replace(",", ".")
+    amount_str = _fmt_amount(amount)
     person = _esc(d.get("sales_person"))
     invoice_no = _esc(d.get("invoice_number"))
     issued = datetime.now(timezone.utc).date().isoformat()
@@ -1454,7 +1462,7 @@ async def finance_detailed(a=Depends(require_menu("finance"))):
 
 # ---------------- Excel report generation ----------------
 def _idr_fmt(v):
-    return f"Rp {float(v or 0):,.0f}".replace(",", ".")
+    return _fmt_amount(v)
 
 
 def _write_xlsx(sheets: list) -> bytes:
@@ -1765,7 +1773,7 @@ async def _compute_cashflow_forecast(db) -> dict:
 
 
 def _rp(v) -> str:
-    return "Rp " + f"{float(v or 0):,.0f}".replace(",", ".")
+    return _fmt_amount(v)
 
 
 @router.get("/admin/finance/cashflow-forecast/export")
