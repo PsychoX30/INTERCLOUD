@@ -924,6 +924,29 @@ supervisorctl update
 supervisorctl restart intercloud-backend || true
 
 # ------------------------------------------------------------------
+# 8-pre. Narrow sudoers rules for the in-app updater
+#   The admin UI (Admin ▸ Backup, Restore & Update) runs scripts/update.sh
+#   as the `intercloud` service user. That user cannot reach the root-owned
+#   supervisor socket or reload nginx, so grant exactly the two commands the
+#   updater needs — nothing else — and validate with visudo before install.
+# ------------------------------------------------------------------
+log "Installing narrow sudoers rules for the in-app updater"
+SUDOERS_SUP=/etc/sudoers.d/supervisor-restart-backend
+SUDOERS_NGINX=/etc/sudoers.d/nginx-reload
+SUPERVISORCTL_BIN="$(command -v supervisorctl || echo /usr/bin/supervisorctl)"
+install -o root -g root -m 0440 /dev/stdin "$SUDOERS_SUP" <<SUDOD
+# Deploy user may restart exactly one supervised program, nothing else.
+Cmnd_Alias SUPERVISOR_BACKEND_RESTART = $SUPERVISORCTL_BIN restart intercloud-backend
+intercloud ALL=(root) NOPASSWD: SUPERVISOR_BACKEND_RESTART
+SUDOD
+install -o root -g root -m 0440 /dev/stdin "$SUDOERS_NGINX" <<SUDOD2
+Cmnd_Alias NGINX_RELOAD = /usr/sbin/nginx -t, /bin/systemctl reload nginx
+intercloud ALL=(ALL) NOPASSWD: NGINX_RELOAD
+SUDOD2
+visudo -cf "$SUDOERS_SUP" >/dev/null || { rm -f "$SUDOERS_SUP"; die "visudo rejected $SUDOERS_SUP"; }
+visudo -cf "$SUDOERS_NGINX" >/dev/null || { rm -f "$SUDOERS_NGINX"; die "visudo rejected $SUDOERS_NGINX"; }
+
+# ------------------------------------------------------------------
 # 8a. Daily backup cron — one archive per day, 14-day rolling window
 # ------------------------------------------------------------------
 log "Installing daily backup cron"

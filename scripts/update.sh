@@ -226,7 +226,12 @@ main() {
         rm -rf "$APP_DIR/.ssh"
         ln -s "$DEPLOY_KEY_DIR" "$APP_DIR/.ssh"
     }
-    if ! restore_deploy_key_link; then
+    # A fresh public install clones over HTTPS and has no SSH deploy key.
+    # Only SSH remotes need the key; over HTTPS `git fetch` works anonymously.
+    REMOTE_URL="$(git remote get-url origin 2>/dev/null || true)"
+    if [[ "$REMOTE_URL" == http://* || "$REMOTE_URL" == https://* ]]; then
+        :
+    elif ! restore_deploy_key_link; then
         echo "!! Deploy key missing: $DEPLOY_KEY_DIR not found."
         echo "!! Restore it from /var/backups/intercloud-ssh-*/ before retrying."
         exit 6
