@@ -1169,6 +1169,22 @@ else
     if certbot certificates 2>/dev/null | grep -q "Domains:.*\b${PORTAL_DOMAIN}\b"; then
       log "Let's Encrypt cert already exists for $PORTAL_DOMAIN — renewing"
       certbot renew --quiet --nginx || warn "certbot renew failed (non-fatal)"
+      # `certbot renew` only touches certs it manages and does NOT install
+      # the 443 vhost / redirect that `certbot --nginx` writes. A fresh host
+      # that still has a cert from a previous install (e.g. after purge) would
+      # end up HTTP-only despite "HTTPS enabled". Re-run --nginx (it reuses
+      # the existing cert when --keep-until-expiring) to (re)apply the vhost.
+      if ! grep -qE 'listen\s+443\s+ssl' /etc/nginx/sites-available/intercloud 2>/dev/null; then
+        log "443 vhost missing after renew — applying certbot nginx config"
+        EXTRA_D=""
+        WWW_IP="$(getent hosts "www.$PORTAL_DOMAIN" | awk '{print $1}' | head -n1)"
+        [[ "$WWW_IP" == "$SERVER_IP" ]] && EXTRA_D="-d www.$PORTAL_DOMAIN"
+        certbot --nginx --non-interactive --agree-tos \
+               --email "$LETSENCRYPT_EMAIL" \
+               --redirect --keep-until-expiring \
+               -d "$PORTAL_DOMAIN" $EXTRA_D \
+          || warn "certbot --nginx failed to apply vhost (portal may stay HTTP-only)"
+      fi
     else
       EXTRA_D=""
       WWW_IP="$(getent hosts "www.$PORTAL_DOMAIN" | awk '{print $1}' | head -n1)"
@@ -1306,8 +1322,17 @@ case "$HC_LOGIN" in
 esac
 
 # Nginx + frontend statis
-if systemctl is-active --quiet nginx && curl -fsS --max-time 8 "http://127.0.0.1/" 2>/dev/null | grep -qi "<html"; then
-  hc_add OK "Nginx/Frontend" "aktif + SPA tersaji di port 80"
+# After certbot enables the HTTP→HTTPS redirect, port 80 answers 301 with an
+# empty body. Check HTTPS on loopback via --resolve when a cert exists,
+# otherwise the plain port-80 SPA check.
+SPA_URL="http://127.0.0.1/"
+SPA_CURL_ARGS=(-fsS --max-time 8)
+if [[ -n "$PORTAL_DOMAIN" && -f "/etc/letsencrypt/live/${PORTAL_DOMAIN}/cert.pem" ]]; then
+  SPA_URL="https://${PORTAL_DOMAIN}/"
+  SPA_CURL_ARGS=(-kfsS --max-time 8 --resolve "${PORTAL_DOMAIN}:443:127.0.0.1")
+fi
+if systemctl is-active --quiet nginx && curl "${SPA_CURL_ARGS[@]}" "$SPA_URL" 2>/dev/null | grep -qi "<html"; then
+  hc_add OK "Nginx/Frontend" "aktif + SPA tersaji di ${SPA_URL%%://*}://"
 elif systemctl is-active --quiet nginx; then
   hc_add WARN "Nginx/Frontend" "nginx aktif tapi respons SPA tidak terdeteksi"
 else
@@ -1316,15 +1341,21 @@ fi
 
 # SSL / HTTPS
 SSL_CERT="/etc/letsencrypt/live/${PORTAL_DOMAIN}/cert.pem"
+ssl_serving=0
+if ss -tlnp 2>/dev/null | grep -qE ':443\s'; then
+  ssl_serving=1
+fi
 if [[ -n "$PORTAL_DOMAIN" && -f "$SSL_CERT" ]]; then
   SSL_EXP="$(openssl x509 -enddate -noout -in "$SSL_CERT" 2>/dev/null | cut -d= -f2)"
   SSL_DAYS=$(( ( $(date -d "$SSL_EXP" +%s 2>/dev/null || echo 0) - $(date +%s) ) / 86400 ))
-  if (( SSL_DAYS > 21 )); then
-    hc_add OK "SSL/HTTPS" "cert Let's Encrypt valid, sisa ${SSL_DAYS} hari (auto-renew via certbot.timer)"
-  elif (( SSL_DAYS > 0 )); then
-    hc_add WARN "SSL/HTTPS" "cert kedaluwarsa dalam ${SSL_DAYS} hari - cek: systemctl status certbot.timer"
-  else
+  if (( SSL_DAYS <= 0 )); then
     hc_add FAIL "SSL/HTTPS" "cert sudah kedaluwarsa - jalankan: certbot renew"
+  elif (( ssl_serving == 0 )); then
+    hc_add FAIL "SSL/HTTPS" "cert ada (sisa ${SSL_DAYS} hari) TAPI nginx tidak listen 443 - jalankan: certbot --nginx --redirect -d $PORTAL_DOMAIN"
+  elif (( SSL_DAYS > 21 )); then
+    hc_add OK "SSL/HTTPS" "cert Let's Encrypt valid, sisa ${SSL_DAYS} hari (auto-renew via certbot.timer)"
+  else
+    hc_add WARN "SSL/HTTPS" "cert kedaluwarsa dalam ${SSL_DAYS} hari - cek: systemctl status certbot.timer"
   fi
 else
   hc_add WARN "SSL/HTTPS" "belum ada cert - portal berjalan HTTP only (lihat langkah certbot di atas)"
