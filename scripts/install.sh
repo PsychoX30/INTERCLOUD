@@ -594,9 +594,16 @@ fi
 sudo -u intercloud -H bash -c "
   set -e
   cd '$APP_DIR/frontend'
-  yarn install --frozen-lockfile || yarn install
+sudo -u intercloud -H bash -c "
+  set -e
+  cd '$APP_DIR/frontend'
+  # package-lock.json v3 (npm) is the lockfile; repo has no yarn.lock, so
+  # yarn resolves loose ranges and lands on packages requiring Node >= 22
+  # (e.g. @testing-library/jest-dom 6.10.0) that fail the engine check on
+  # Node 20. npm ci follows the committed lockfile exactly.
+  npm ci --legacy-peer-deps --no-audit --no-fund
   # Cap Node heap for low-RAM VPS builds. React build otherwise OOMs at ~1.5GB.
-  NODE_OPTIONS='--max-old-space-size=2048' yarn build
+  NODE_OPTIONS='--max-old-space-size=2048' npx --no-install craco build
 "
 
 # ------------------------------------------------------------------
