@@ -594,9 +594,6 @@ fi
 sudo -u intercloud -H bash -c "
   set -e
   cd '$APP_DIR/frontend'
-sudo -u intercloud -H bash -c "
-  set -e
-  cd '$APP_DIR/frontend'
   # package-lock.json v3 (npm) is the lockfile; repo has no yarn.lock, so
   # yarn resolves loose ranges and lands on packages requiring Node >= 22
   # (e.g. @testing-library/jest-dom 6.10.0) that fail the engine check on
