@@ -376,7 +376,9 @@ fi
 #     pointing at different keyrings: /etc/apt/keyrings vs /usr/share/keyrings)
 #   - "NO_PUBKEY 2F59B5F99B1BE0B4" (stale or missing keyring)
 log "Purging any stale NodeSource apt configuration"
-grep -RilsE "deb\.nodesource\.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r rm -f
+# `|| true`: no file matches on a fresh box, grep exits 1, and `xargs -r` then
+# exits 0 — the pipeline takes grep's failure and `set -e` kills the installer.
+( grep -RilsE "deb\.nodesource\.com" /etc/apt/sources.list.d/ 2>/dev/null || true ) | xargs -r rm -f
 rm -f /etc/apt/sources.list.d/nodesource.list \
       /etc/apt/sources.list.d/nodesource.sources \
       /etc/apt/sources.list.d/nodejs.list
@@ -398,7 +400,7 @@ curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
   || die "NodeSource setup script failed. Check network access to deb.nodesource.com then re-run this installer."
 
 # Sanity: exactly ONE repo definition must exist after the setup script ran.
-NS_COUNT=$(grep -RlsE "deb\.nodesource\.com" /etc/apt/sources.list.d/ 2>/dev/null | wc -l)
+NS_COUNT=$( (grep -RlsE "deb\.nodesource\.com" /etc/apt/sources.list.d/ 2>/dev/null || true) | wc -l)
 [[ "$NS_COUNT" -eq 1 ]] || die "Expected exactly 1 NodeSource repo file, found $NS_COUNT. Inspect /etc/apt/sources.list.d/ then re-run."
 apt-get update -y
 if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | cut -c2-3)" -lt 20 ]]; then
